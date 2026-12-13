@@ -5,7 +5,7 @@ import traceback
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, List, Dict, Tuple, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -25,7 +25,7 @@ class TangPingHelper(_PluginBase):
     plugin_name = "躺平PT助手"
     plugin_desc = "躺平PT自动领红包、抽奖累加器与勋章领取。\n支持自动领取红包、循环抽奖、自动领取魔力加成≥0的可领取勋章，各功能独立开关与定时，每日统计数据按天清除。"
     plugin_icon = "tangping.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.5"
     plugin_author = "liheji"
     author_url = "https://github.com/liheji"
     plugin_config_prefix = "tangpinghelper_"
@@ -52,6 +52,9 @@ class TangPingHelper(_PluginBase):
     LOTTERY_DRAW_PATH = "/web/omnibot/lottery/draw"
     LOTTERY_DELAY = 5  # 固定每轮间隔（秒）
     LOTTERY_REQUEST_TIMEOUT = 120  # 批量抽奖耗时较长，避免服务端已执行但客户端提前断开
+    MESSAGE_PAGE_PATH = "/messages.php"
+    MESSAGE_DELETE_BATCH_SIZE = 10
+    MESSAGE_DELETE_DELAY = 0.1  # 每批删除间隔（秒）
     MEDAL_PAGE_PATH = "/medal.php"
     MEDAL_AJAX_PATH = "/ajax.php"
     MEDAL_DELAY = 1.2  # 每次领取间隔（秒）
@@ -68,6 +71,8 @@ class TangPingHelper(_PluginBase):
     _enabled_lottery: bool = False
     _enabled_redpacket: bool = False
     _enabled_medal: bool = False
+    _delete_redpacket_messages: bool = True
+    _delete_lottery_messages: bool = True
 
     # 各功能独立 cron
     _cron_lottery: str = ""
@@ -92,6 +97,8 @@ class TangPingHelper(_PluginBase):
             self._enabled_lottery = config.get("enabled_lottery", False)
             self._enabled_redpacket = config.get("enabled_redpacket", False)
             self._enabled_medal = config.get("enabled_medal", False)
+            self._delete_redpacket_messages = config.get("delete_redpacket_messages", False)
+            self._delete_lottery_messages = config.get("delete_lottery_messages", False)
 
             self._cron_lottery = config.get("cron_lottery") or "0 */6 * * *"
             self._cron_redpacket = config.get("cron_redpacket") or "*/10 * * * *"
@@ -176,6 +183,8 @@ class TangPingHelper(_PluginBase):
             "enabled_lottery": self._enabled_lottery,
             "enabled_redpacket": self._enabled_redpacket,
             "enabled_medal": self._enabled_medal,
+            "delete_redpacket_messages": self._delete_redpacket_messages,
+            "delete_lottery_messages": self._delete_lottery_messages,
             "cron_lottery": self._cron_lottery,
             "cron_redpacket": self._cron_redpacket,
             "cron_medal": self._cron_medal,
@@ -534,6 +543,22 @@ class TangPingHelper(_PluginBase):
             return None
 
     def _run_redpacket(self, site_info: Dict) -> Dict:
+        """执行红包领取，并在 finally 中批量删除本次捕获的红包消息 ID。"""
+        stats = None
+        try:
+            stats = self._run_redpacket_core(site_info)
+            return stats
+        finally:
+            message_ids = (stats or {}).get("message_ids", [])
+            if self._delete_redpacket_messages and message_ids:
+                try:
+                    self._delete_message_ids(site_info, message_ids, "红包")
+                except Exception as e:
+                    logger.warning(
+                        f"[消息清理] 清理红包消息失败，已跳过: {e}"
+                    )
+
+    def _run_redpacket_core(self, site_info: Dict) -> Dict:
         """
         自动领红包核心逻辑。
         返回统计信息字典。
@@ -544,6 +569,7 @@ class TangPingHelper(_PluginBase):
             "daily_limit_reached": False,
             "limit_reason": "",
             "errors": [],
+            "message_ids": [],
         }
 
         # 加载今日已有累计（固定键，避免跨午夜不一致）
@@ -788,6 +814,16 @@ class TangPingHelper(_PluginBase):
                 remain = claim_data.get("remain_count", 0)
                 claimed_count += 1
                 total_magic += magic
+                claimed_packet_id = int(packet_id)
+                if self._delete_redpacket_messages:
+                    message_id = self._capture_redpacket_message_id(
+                        site_info, claimed_packet_id
+                    )
+                    if (
+                        message_id is not None
+                        and message_id not in stats["message_ids"]
+                    ):
+                        stats["message_ids"].append(message_id)
                 logger.info(
                     f"[红包] ✅ 领取成功，获得魔力:{magic}，剩余次数:{remain}，累计:{claimed_count}个/{total_magic}魔力")
 
@@ -958,7 +994,145 @@ class TangPingHelper(_PluginBase):
                     return value
         return None
 
+    @staticmethod
+    def _parse_message_ids(html: str, title: str) -> List[int]:
+        """从消息搜索结果中提取标题完全匹配的消息 ID。"""
+        if not html:
+            return []
+
+        root = etree.HTML(html)
+        if root is None:
+            return []
+
+        message_ids = []
+        seen = set()
+        for anchor in root.xpath(
+            "//a[contains(@href, 'action=viewmessage')]"
+        ):
+            if TangPingHelper._node_text(anchor) != title:
+                continue
+            query = parse_qs(urlparse(anchor.get("href") or "").query)
+            raw_id = next(iter(query.get("id") or []), "")
+            if not raw_id.isdigit():
+                continue
+            message_id = int(raw_id)
+            if message_id not in seen:
+                seen.add(message_id)
+                message_ids.append(message_id)
+        return message_ids
+
+    def _find_message_ids(
+        self, site_info: Dict, keyword: str, title: str,
+        place: str, label: str
+    ) -> Optional[List[int]]:
+        search_path = (
+            f"{self.MESSAGE_PAGE_PATH}?action=viewmailbox"
+            f"&keyword={quote(keyword, safe='')}&place={place}&box=1"
+        )
+        try:
+            res = self._make_get_request(site_info, search_path)
+        except Exception as e:
+            logger.warning(f"[消息清理] 查询{label}消息失败: {e}")
+            return None
+        if res is None or res.status_code != 200:
+            status = res.status_code if res is not None else "无响应"
+            logger.warning(f"[消息清理] 查询{label}消息失败: HTTP {status}")
+            return None
+        return self._parse_message_ids(res.text or "", title)
+
+    def _delete_message_ids(
+        self, site_info: Dict, message_ids: List[int], label: str
+    ) -> Dict[str, int]:
+        stats = {"deleted": 0, "failed": 0}
+        unique_ids = list(dict.fromkeys(int(item) for item in message_ids))
+        for offset in range(0, len(unique_ids), self.MESSAGE_DELETE_BATCH_SIZE):
+            batch = unique_ids[offset:offset + self.MESSAGE_DELETE_BATCH_SIZE]
+            data = {
+                "action": "moveordel",
+                "messages[]": [str(message_id) for message_id in batch],
+                "delete": "删除",
+                "box": "1",
+            }
+            try:
+                res = self._make_post_request(
+                    site_info, self.MESSAGE_PAGE_PATH, data=data
+                )
+            except Exception as e:
+                res = None
+                reason = str(e)
+            else:
+                reason = (
+                    f"HTTP {res.status_code}" if res is not None else "无响应"
+                )
+
+            if res is not None and 0 < res.status_code < 400:
+                stats["deleted"] += len(batch)
+            else:
+                stats["failed"] += len(batch)
+                logger.warning(
+                    f"[消息清理] 批量删除{label}消息失败: {reason}，"
+                    f"IDs={batch}"
+                )
+            if offset + self.MESSAGE_DELETE_BATCH_SIZE < len(unique_ids):
+                time.sleep(self.MESSAGE_DELETE_DELAY)
+        return stats
+
+    def _capture_redpacket_message_id(
+        self, site_info: Dict, packet_id: int
+    ) -> Optional[int]:
+        """领取成功后立即捕获对应的红包消息 ID，失败不影响继续领取。"""
+        title = f"您领取了红包 #{packet_id}"
+        message_ids = self._find_message_ids(
+            site_info,
+            str(packet_id),
+            title,
+            "body",
+            f"红包 {packet_id}",
+        )
+        if message_ids is None:
+            return None
+        if not message_ids:
+            logger.warning(
+                f"[消息清理] 未找到红包 {packet_id} 的领取消息，已跳过"
+            )
+            return None
+        return max(message_ids)
+
+    def _capture_latest_lottery_message_id(
+        self, site_info: Dict
+    ) -> Optional[int]:
+        """每次抽奖成功后立即捕获最新一条抽奖汇总消息 ID。"""
+        message_ids = self._find_message_ids(
+            site_info,
+            "站内抽奖结果汇总",
+            "站内抽奖结果汇总",
+            "title",
+            "抽奖",
+        )
+        if message_ids is None:
+            return None
+        if not message_ids:
+            logger.warning("[消息清理] 未找到本次抽奖汇总消息，已跳过")
+            return None
+        return max(message_ids)
+
     def _run_lottery(self, site_info: Dict) -> Dict:
+        """执行抽奖，并在 finally 中批量删除本次捕获的抽奖消息 ID。"""
+        stats = None
+        try:
+            stats = self._run_lottery_core(site_info)
+            return stats
+        finally:
+            message_ids = (stats or {}).get("message_ids", [])
+            if self._delete_lottery_messages and message_ids:
+                try:
+                    self._delete_message_ids(site_info, message_ids, "抽奖")
+                except Exception as e:
+                    logger.warning(
+                        f"[消息清理] 清理抽奖消息失败，已跳过: {e}"
+                    )
+
+    def _run_lottery_core(self, site_info: Dict) -> Dict:
         """
         抽奖累加器核心逻辑。
         1. 先抓 omnibot_lottery.php 解析今日剩余次数
@@ -1005,6 +1179,7 @@ class TangPingHelper(_PluginBase):
             "unconfirmed_draws_without_cost": unconfirmed_draws_without_cost,
             "incomplete": incomplete,
             "errors": [],
+            "message_ids": [],
             "stopped_early": False,
             "stop_reason": "",
             "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1119,6 +1294,15 @@ class TangPingHelper(_PluginBase):
             ok = data.get("ok")
 
             if ok is True:
+                if self._delete_lottery_messages:
+                    message_id = self._capture_latest_lottery_message_id(
+                        site_info
+                    )
+                    if (
+                        message_id is not None
+                        and message_id not in stats["message_ids"]
+                    ):
+                        stats["message_ids"].append(message_id)
                 draw_count = data.get("draw_count", 0)
                 cost = data.get("total_cost", 0)
                 compensated = data.get("total_compensated_bonus", 0)
@@ -1863,6 +2047,32 @@ class TangPingHelper(_PluginBase):
                                     }
                                 ]
                             },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'delete_redpacket_messages',
+                                            'label': '清理红包领取消息',
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'delete_lottery_messages',
+                                            'label': '清理抽奖汇总消息',
+                                        }
+                                    }
+                                ]
+                            },
                         ]
                     },
                     # 第二排：自动抽奖 | 抽奖周期 | 立即抽奖
@@ -2025,6 +2235,7 @@ class TangPingHelper(_PluginBase):
                                                     '抽奖固定循环至次数用完（间隔5s）；红包循环领取至无红包；'
                                                     '勋章会遍历全部分页，领取所有魔力加成≥0且可领取（含购买）的勋章；'
                                                     '加成为负或无法解析的勋章禁止领取。'
+                                                    '红包与抽奖消息清理可分别关闭；开启时按本次捕获的消息 ID 分批删除，每批最多10条。'
                                         }
                                     }
                                 ]
@@ -2039,6 +2250,8 @@ class TangPingHelper(_PluginBase):
             "enabled_lottery": False,
             "enabled_redpacket": False,
             "enabled_medal": False,
+            "delete_redpacket_messages": True,
+            "delete_lottery_messages": True,
             "cron_lottery": "0 */6 * * *",
             "cron_redpacket": "*/10 * * * *",
             "cron_medal": "0 9 * * *",
