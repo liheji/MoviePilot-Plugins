@@ -2,6 +2,7 @@
 """
 北洋园PT开注助手（tjupthelper）
 从北洋园PT论坛「PT站点开放注册（邀请）信息汇总」主题抓取开注公告，每日运行一次（失败自动重试），
+同时兼容旧版论坛 HTML 和新版异步 JSON 接口，按旧入口是否跳转到新版论坛主题自动选择。
 帖子正文的站点名/站点地址/开注起止时间全部交给 OpenAI 兼容大模型识别（不再做本地字符匹配），
 识别结果入库后按列表连续展示（开注过期折叠，点击加载），当前时间落在开注窗口时发送通知。
 """
@@ -25,12 +26,16 @@ from .openai import OpenAi
 from .parser import (
     apply_ai_items,
     build_batch_text,
+    forum_redirects_to_v2,
+    forum_redirects_to_v2_login,
     merge_records,
     parse_ai_response,
     parse_forum_page,
+    parse_v2_topic_page,
     scan_page,
     scan_page_limit,
     status_of,
+    v2_last_page,
     window_text,
     _coerce_dt,
 )
@@ -46,7 +51,7 @@ class TjuptHelper(_PluginBase):
         "成功执行一次即当日完成，失败按设定重试。"
     )
     plugin_icon = "Tjupt_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "liheji"
     author_url = "https://github.com/liheji"
     plugin_config_prefix = "tjupthelper_"
@@ -55,6 +60,9 @@ class TjuptHelper(_PluginBase):
 
     # ==================== 常量 ====================
     FORUM_URL = "/forums.php?action=viewtopic&topicid={topic_id}&page={page}"
+    V2_BASE_URL = "https://tjupt.org"
+    V2_FORUM_PATH = "/v2/forum/t/{topic_id}"
+    V2_API_PATH = "/api/v2/forum/topics/{topic_id}"
 
     # ==================== 运行时属性 ====================
     _scheduler: Optional[BackgroundScheduler] = None
@@ -243,10 +251,13 @@ class TjuptHelper(_PluginBase):
         if url:
             url = re.sub(r"/forums\.php.*$", "", url)
             url = re.sub(r"/attend.*$", "", url)
+            url = re.sub(r"/v2(?:/.*)?$", "", url)
             url = url.rstrip("/")
         return url or "https://www.tjupt.org"
 
-    def _make_get_request(self, site_info: Dict, url: str):
+    def _make_get_request(self, site_info: Dict, url: str,
+                          headers: Optional[Dict] = None,
+                          allow_redirects: bool = True):
         cookies = site_info.get("cookie")
         ua = site_info.get("ua")
         proxies = settings.PROXY if site_info.get("proxy") else None
@@ -255,7 +266,24 @@ class TjuptHelper(_PluginBase):
             ua=ua,
             proxies=proxies,
             timeout=30,
-        ).get_res(url=url)
+            headers=headers,
+        ).get_res(url=url, allow_redirects=allow_redirects)
+
+    def _detect_forum_version(self, site_info: Dict, topic_id: str) -> str:
+        """探测旧入口：明确跳转到新版主题页才使用异步接口，其余继续走旧版。"""
+        base_url = self._get_base_url(site_info)
+        url = base_url + self.FORUM_URL.format(topic_id=topic_id, page=0)
+        res = self._make_get_request(site_info, url, allow_redirects=False)
+        status = res.status_code if res is not None else None
+        location = res.headers.get("Location", "") if res is not None else ""
+        if forum_redirects_to_v2(status, location, topic_id):
+            logger.info("[开注] 检测到旧论坛入口跳转到新版主题页，使用异步接口")
+            return "v2"
+        if forum_redirects_to_v2_login(status, location):
+            logger.error("[开注] 旧论坛入口跳转到新版登录页，北洋园PT站点 Cookie 已失效")
+            return "login"
+        logger.debug(f"[开注] 未检测到新版论坛跳转，使用旧版页面解析：status={status}, location={location or '-'}")
+        return "legacy"
 
     def _fetch_forum_page(self, site_info: Dict, page: int, topic_id: str) -> Optional[str]:
         base_url = self._get_base_url(site_info)
@@ -278,6 +306,69 @@ class TjuptHelper(_PluginBase):
         last = max(pages) if pages else 0
         logger.info(f"[开注] 主题共 {last + 1} 页，最后一页索引 {last}")
         return last
+
+    def _fetch_v2_forum_page(self, site_info: Dict, page: int,
+                             topic_id: str) -> Tuple[Optional[Dict], str]:
+        """读取新版主题异步接口的一页数据（page 从 1 开始）。"""
+        forum_path = self.V2_FORUM_PATH.format(topic_id=topic_id)
+        url = (
+            self.V2_BASE_URL
+            + self.V2_API_PATH.format(topic_id=topic_id)
+            + f"?page={page}"
+        )
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "X-TJUPT-Request": "1",
+            "Referer": f"{self.V2_BASE_URL}{forum_path}?page={page}",
+        }
+        ua = site_info.get("ua")
+        if ua:
+            headers["User-Agent"] = ua
+        res = self._make_get_request(site_info, url, headers=headers)
+        if res is None:
+            error = "读取新版论坛接口失败（无响应）"
+            logger.error(f"[开注] {error}: {url}")
+            return None, error
+        if res.status_code in (401, 403):
+            error = "新版论坛接口鉴权失败，请更新北洋园PT站点 Cookie（需包含 access_token）"
+            logger.error(f"[开注] {error}: HTTP {res.status_code}")
+            return None, error
+
+        payload = None
+        try:
+            payload = res.json()
+        except ValueError:
+            pass
+        error_data = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error_data, dict):
+            code = str(error_data.get("code") or "")
+            detail = str(error_data.get("message") or "新版论坛接口返回错误")
+            if code == "unauthenticated":
+                detail = "新版论坛接口鉴权失败，请更新北洋园PT站点 Cookie（需包含 access_token）"
+            logger.error(f"[开注] {detail}: {url}")
+            return None, detail
+        if res.status_code != 200:
+            error = f"读取新版论坛第 {page} 页失败：HTTP {res.status_code}"
+            logger.error(f"[开注] {error}: {url}")
+            return None, error
+        if not isinstance(payload, dict):
+            error = f"读取新版论坛第 {page} 页失败：返回内容不是有效 JSON"
+            logger.error(f"[开注] {error}: {url}")
+            return None, error
+        return payload, ""
+
+    def _get_v2_last_page(self, site_info: Dict,
+                          topic_id: str) -> Tuple[int, str]:
+        payload, error = self._fetch_v2_forum_page(site_info, 1, topic_id)
+        if error:
+            return 0, error
+        last_page = v2_last_page(payload)
+        if not last_page:
+            error = "新版论坛接口缺少有效分页信息"
+            logger.error(f"[开注] {error}")
+            return 0, error
+        logger.info(f"[开注] 新版主题共 {last_page} 页，最后一页为 {last_page}")
+        return last_page, ""
 
     # ==================== 扫描与入库 ====================
 
@@ -352,32 +443,53 @@ class TjuptHelper(_PluginBase):
 
         topic_id = self._topic_id
         base_url = self._get_base_url(site_info)
-        last_page = self._get_last_page(site_info, topic_id)
+        version = self._detect_forum_version(site_info, topic_id)
+        if version == "login":
+            return False, "北洋园PT站点 Cookie 已失效，请更新站点 Cookie（新版接口需包含 access_token）"
         now = datetime.now()
         rescan = self._rescan
         page_limit = scan_page_limit(self._max_pages, rescan)
+
+        if version == "v2":
+            last_page, error = self._get_v2_last_page(site_info, topic_id)
+            if error:
+                return False, error
+            pages = range(last_page, 0, -1)
+        else:
+            last_page = self._get_last_page(site_info, topic_id)
+            pages = range(last_page + 1, 0, -1)
 
         active: Dict[str, Dict] = {}
         closed: Dict[str, Dict] = {}
         pages_scanned = 0
         pages_skipped = 0
 
-        for page in range(last_page, -1, -1):
+        for page in pages:
             pages_scanned += 1
             if pages_scanned > page_limit:
                 logger.info(f"[开注] 已达最大扫描页数 {page_limit}，停止继续往旧页扫描")
                 break
 
-            html = self._fetch_forum_page(site_info, page, topic_id)
-            if html is None:
-                return False, f"第 {page + 1} 页抓取失败"
-
-            posts = parse_forum_page(
-                html,
-                topic_id=topic_id,
-                base_url=base_url,
-            )
-            logger.info(f"[开注] 第 {page + 1} 页解析到 {len(posts)} 个帖子")
+            page_no = page if version == "v2" else page + 1
+            if version == "v2":
+                payload, error = self._fetch_v2_forum_page(site_info, page, topic_id)
+                if error:
+                    return False, error
+                posts = parse_v2_topic_page(
+                    payload,
+                    topic_id=topic_id,
+                    base_url=self.V2_BASE_URL,
+                )
+            else:
+                html = self._fetch_forum_page(site_info, page, topic_id)
+                if html is None:
+                    return False, f"第 {page_no} 页抓取失败"
+                posts = parse_forum_page(
+                    html,
+                    topic_id=topic_id,
+                    base_url=base_url,
+                )
+            logger.info(f"[开注] 第 {page_no} 页读取到 {len(posts)} 个帖子")
             if not posts:
                 continue
 
@@ -385,7 +497,7 @@ class TjuptHelper(_PluginBase):
             if not ok:
                 # 已在本页立即重试过一次，仍然失败则跳过该页，继续往旧页扫描
                 pages_skipped += 1
-                logger.warning(f"[开注] 第 {page + 1} 页 AI 识别失败，已跳过：{err}")
+                logger.warning(f"[开注] 第 {page_no} 页 AI 识别失败，已跳过：{err}")
                 continue
 
             # 页面内最新优先；方案A：遇到开注已结束的帖子即停止往更旧页面扫描
@@ -404,7 +516,7 @@ class TjuptHelper(_PluginBase):
                     continue
                 closed.setdefault(pid, self._build_record(post, now_str))
             if stopped:
-                logger.info(f"[开注] 第 {page + 1} 页遇到已结束的开注公告，停止往更旧页面扫描")
+                logger.info(f"[开注] 第 {page_no} 页遇到已结束的开注公告，停止往更旧页面扫描")
                 break
 
         _, corrected = self._merge_records(active, closed)

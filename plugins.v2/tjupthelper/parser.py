@@ -3,8 +3,8 @@
 tjupthelper 解析模块（纯函数，不依赖 MoviePilot 宿主，只依赖标准库与 lxml，便于单元测试）。
 
 职责划分：
-  - 本地：HTML 结构解析（帖子边界/楼层/作者/发帖时间/正文文本）、AI 返回值的归一化与
-          合法性校验、开注状态计算、方案A「遇到已结束即停止」判定。
+  - 本地：旧版 HTML / 新版异步 JSON 的帖子结构转换、AI 返回值的归一化与合法性校验、
+          开注状态计算、方案A「遇到已结束即停止」判定。
   - AI  ：从帖子正文里识别「站点名 / 站点地址 / 开注起止时间」，见 openai/__init__.py。
 """
 import html as htmlmod
@@ -12,6 +12,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from lxml import etree
 
@@ -429,6 +430,105 @@ def merge_records(existing: List[Dict],
 
     records = sorted(merged.values(), key=lambda r: r.get("post_time") or "", reverse=True)
     return records, corrected
+
+
+# --------------------------------------------------------------------------- #
+# 新版论坛异步接口
+# --------------------------------------------------------------------------- #
+def forum_redirects_to_v2(status_code, location: str, topic_id: str) -> bool:
+    """
+    旧论坛入口是否明确跳转到新版主题页。
+
+    当前站点实际返回 301，签到入口使用 302，因此两者都接受；只跳到登录页或其他
+    路径时仍走旧版流程。
+    """
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError):
+        return False
+    if code not in (301, 302):
+        return False
+    path = urlparse(str(location or "")).path.rstrip("/")
+    return path == f"/v2/forum/t/{str(topic_id).strip()}"
+
+
+def forum_redirects_to_v2_login(status_code, location: str) -> bool:
+    """旧入口是否因为未登录而跳转到新版登录页。"""
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError):
+        return False
+    if code not in (301, 302):
+        return False
+    return urlparse(str(location or "")).path.rstrip("/") == "/v2/login"
+
+
+def v2_last_page(payload: Dict) -> int:
+    """从新版主题接口的 meta.pagination 读取最后一页（API 页码从 1 开始）。"""
+    if not isinstance(payload, dict):
+        return 0
+    meta = payload.get("meta")
+    pagination = meta.get("pagination") if isinstance(meta, dict) else None
+    if not isinstance(pagination, dict):
+        return 0
+    try:
+        last_page = int(pagination.get("last_page"))
+    except (TypeError, ValueError):
+        return 0
+    return last_page if last_page > 0 else 0
+
+
+def parse_v2_topic_page(
+    payload: Dict,
+    topic_id: str = "15461",
+    base_url: str = _BASE_URL,
+) -> List[Dict]:
+    """
+    把新版 /api/v2/forum/topics/{topic_id} 响应转换成旧版解析器的帖子结构。
+    返回顺序与接口一致（旧 -> 新），正文只做 HTML 实体解码和空白归一化。
+    """
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    raw_posts = data.get("posts") if isinstance(data, dict) else None
+    if not isinstance(raw_posts, list):
+        return []
+
+    meta = payload.get("meta")
+    pagination = meta.get("pagination") if isinstance(meta, dict) else {}
+    pagination = pagination if isinstance(pagination, dict) else {}
+    try:
+        page = max(1, int(pagination.get("page") or 1))
+    except (TypeError, ValueError):
+        page = 1
+
+    base = str(base_url or _BASE_URL).rstrip("/")
+    topic = str(topic_id or "")
+    post_url = f"{base}/v2/forum/t/{topic}?page={page}"
+    posts = []
+    for raw in raw_posts:
+        if not isinstance(raw, dict) or raw.get("deleted") is True:
+            continue
+        pid = str(raw.get("id") or "").strip()
+        if not pid.isdigit():
+            continue
+        author = raw.get("author")
+        author = author if isinstance(author, dict) else {}
+        user = author.get("user")
+        user = user if isinstance(user, dict) else {}
+        username = str(user.get("username") or "").strip()
+        user_en_name = str(user.get("title") or "").strip()
+        content = _collapse(_unescape(str(raw.get("body") or "")))
+        posts.append({
+            "pid": pid,
+            "post_no": f"#{pid}",
+            "post_url": post_url,
+            "username": username,
+            "user_en_name": user_en_name,
+            "post_time": str(raw.get("created_at") or "").strip(),
+            "content": content,
+        })
+    return posts
 
 
 # --------------------------------------------------------------------------- #
