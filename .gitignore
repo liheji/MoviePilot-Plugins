@@ -166,3 +166,6 @@ cython_debug/
 dist/
 node_modules/
 *.zip
+shpei
+tangping
+test
