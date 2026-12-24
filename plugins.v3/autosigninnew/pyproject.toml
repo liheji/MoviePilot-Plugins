@@ -1,0 +1,7 @@
+[project]
+name = "moviepilot-plugin-autosigninnew"
+dynamic = ["version"]
+requires-python = ">=3.14"
+dependencies = [
+    "openai~=2.33",
+]
