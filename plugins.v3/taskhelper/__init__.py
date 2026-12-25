@@ -41,7 +41,7 @@ class TaskHelper(_PluginBase):
         "支持直接领取和每站唯一默认任务定时领取。"
     )
     plugin_icon = "PTHelper_A.png"
-    plugin_version = "2.0.4"
+    plugin_version = "2.0.5"
     plugin_author = "liheji"
     author_url = "https://github.com/liheji"
     plugin_config_prefix = "taskhelper_"
@@ -373,12 +373,23 @@ class TaskHelper(_PluginBase):
         if not target:
             return
         target["claimed"] = True
+        target["claimed_at"] = self._now().strftime("%Y-%m-%d %H:%M:%S")
         target["claimable"] = False
         target["state"] = "已领取"
         target["reason"] = "该任务已被你领取"
         apply_site_lock(tasks)
         data["tasks"] = tasks
         self.save_data(key, data)
+
+    def _carry_claim_times(self, tasks: List[Dict],
+                           previous_tasks: List[Dict]) -> None:
+        for task in tasks:
+            if task.get("claimed_at"):
+                continue
+            previous = self._task_by_id(previous_tasks, self._task_id(task))
+            claimed_at = previous.get("claimed_at") if previous else None
+            if claimed_at:
+                task["claimed_at"] = claimed_at
 
     def claim_api(self, data: Dict[str, Any]) -> schemas.Response:
         site_name = ""
@@ -723,6 +734,9 @@ class TaskHelper(_PluginBase):
                 tasks = previous["tasks"]
                 error += "，已保留上次结果"
             if fresh_tasks:
+                self._carry_claim_times(
+                    fresh_tasks, previous.get("tasks") or []
+                )
                 self._prune_stale_default(
                     str(site_id), fresh_tasks,
                     site.get("name") or str(site_id),
@@ -1001,6 +1015,8 @@ class TaskHelper(_PluginBase):
             claim_tip = task.get("reason") or "全部条件满足，可直接领取"
         else:
             claim_text = state
+            if state == "已领取" and task.get("claimed_at"):
+                claim_text = f"已领取 {task['claimed_at']}"
             claim_tip = task.get("reason") or state
         if is_default:
             default_text = "取消默认"
