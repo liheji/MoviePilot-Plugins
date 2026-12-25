@@ -28,3 +28,22 @@ class NexusTaskSite:
     @staticmethod
     def parse_hourly_magic(html: str):
         return parse_hourly_magic(html)
+
+    @staticmethod
+    def claim_request(task):
+        try:
+            wanted = int(task.get("exam_id"))
+        except (TypeError, ValueError):
+            raise ValueError("任务 ID 无效")
+        return "/ajax.php", {"action": "claimTask", "params[exam_id]": wanted}
+
+    @staticmethod
+    def parse_claim_response(response, task):
+        try:
+            result = response.json()
+        except Exception as err:
+            return False, f"领取响应解析失败：{err}"
+        message = result.get("msg") or result.get("message") or ""
+        if result.get("ret") == 0:
+            return True, message or "领取成功"
+        return False, message or f"领取失败（ret={result.get('ret')}）"

@@ -260,6 +260,26 @@ def evaluate_task(task: Dict, hourly_magic: float, now: datetime,
                   ignore_capacity: bool = False,
                   ignore_claimed: bool = False,
                   require_action: bool = True) -> str:
+    if task.get("site_locked") and not ignore_claimed:
+        task["reason"] = "本站已领取其他任务，每站同时只能进行一个任务"
+        return "本站已领取"
+
+    if task.get("status_managed"):
+        claimable = bool(task.get("claimable")) and not task.get("claimed")
+        status_text = task.get("status_text") or task.get("action_text") or "未知"
+        task["checks"] = []
+        if task.get("claimed") and not ignore_claimed:
+            task["reason"] = "该任务已被你领取"
+            return "已领取"
+        if not claimable and not ignore_claimed:
+            task["reason"] = (
+                task.get("unavailable_reason")
+                or f"任务页当前状态：{status_text}"
+            )
+            return "不可领取"
+        task["reason"] = task.get("available_reason") or "任务页当前可开启"
+        return CLAIMABLE_STATE
+
     start = _parse_dt(task.get("start", ""))
     end = _parse_dt(task.get("end", ""))
     if not start or not end:
@@ -368,15 +388,17 @@ def task_state(task: Dict, hourly_magic: float, now: datetime,
 
 
 def apply_site_lock(tasks: List[Dict]) -> List[Dict]:
-    """A site that already claimed one task cannot claim any other task."""
+    """A site with any claimed/active task cannot claim another task."""
     if any(task.get("claimed") for task in tasks):
         for task in tasks:
-            if not task.get("claimed"):
-                task["state"] = "本站已领取"
-                task["reason"] = "本站已领取其他任务，每站同时只能进行一个任务"
-                checks = task.setdefault("checks", [])
-                if not any(item.get("value") == "已有任务被领取" for item in checks):
-                    checks.append(_check("", "已有任务被领取", False))
+            if task.get("claimed"):
+                continue
+            task["site_locked"] = True
+            task["state"] = "本站已领取"
+            task["reason"] = "本站已领取其他任务，每站同时只能进行一个任务"
+            checks = task.setdefault("checks", [])
+            if not any(item.get("value") == "已有任务被领取" for item in checks):
+                checks.append(_check("", "已有任务被领取", False))
     return tasks
 
 
@@ -510,6 +532,7 @@ def _task_from_row(row, headers: Dict[str, int], header_values: List[str],
             if _cell(cells, headers, "描述") is not None else ""
         ),
         "action_text": action_text,
+        "task_id": exam_id,
         "exam_id": exam_id,
         "claimed": claimed,
         "claimable": claimable,

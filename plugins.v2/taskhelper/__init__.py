@@ -14,7 +14,6 @@ from app.plugins import _PluginBase
 from app.utils.http import RequestUtils
 
 from .parser import (
-    BONUS_PATH,
     CLAIMABLE_STATE,
     apply_site_lock,
     evaluate_task,
@@ -36,7 +35,7 @@ class TaskHelper(_PluginBase):
         "支持直接领取和每站唯一默认任务定时领取。"
     )
     plugin_icon = "PTHelper_A.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.2.8"
     plugin_author = "liheji"
     author_url = "https://github.com/liheji"
     plugin_config_prefix = "taskhelper_"
@@ -52,7 +51,6 @@ class TaskHelper(_PluginBase):
     _default_claims: Dict[str, Dict[str, Any]] = {}
     _site_ids: List[Any] = []
     _timeout: int = 20
-    TASK_AJAX_PATH = "/ajax.php"
 
     def init_plugin(self, config: dict = None):
         self.stop_service()
@@ -209,21 +207,40 @@ class TaskHelper(_PluginBase):
         }
 
     @staticmethod
-    def _tasks_with_id(tasks: List[Dict], task_id: Any) -> List[Dict]:
-        try:
-            wanted = int(task_id)
-        except (TypeError, ValueError):
+    def _task_id(task: Dict) -> Any:
+        value = task.get("task_id")
+        return task.get("exam_id") if value in (None, "") else value
+
+    @staticmethod
+    def _normalize_task_id(value: Any) -> Optional[str]:
+        if value is None or isinstance(value, bool):
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @classmethod
+    def _same_task_id(cls, left: Any, right: Any) -> bool:
+        left_id = cls._normalize_task_id(left)
+        return left_id is not None and left_id == cls._normalize_task_id(right)
+
+    @classmethod
+    def _tasks_with_id(cls, tasks: List[Dict], task_id: Any) -> List[Dict]:
+        wanted = cls._normalize_task_id(task_id)
+        if wanted is None:
             return []
         return [
             task for task in tasks
-            if task.get("exam_id") is not None
-            and int(task["exam_id"]) == wanted
+            if cls._same_task_id(cls._task_id(task), wanted)
         ]
 
     @classmethod
     def _task_by_id(cls, tasks: List[Dict], task_id: Any) -> Optional[Dict]:
         matches = cls._tasks_with_id(tasks, task_id)
         return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _site_has_claimed(tasks: List[Dict]) -> bool:
+        return any(task.get("claimed") for task in tasks)
 
     def _default_condition(self, task: Dict, data: Dict,
                            now: Optional[datetime] = None) -> Tuple[str, str]:
@@ -258,12 +275,13 @@ class TaskHelper(_PluginBase):
             join_days=previous.get("join_days"),
         )
 
-    def _request_claim(self, site: Dict, exam_id: int) -> Tuple[bool, str]:
-        """Submit one claim with the verified numeric task ID."""
+    def _request_claim(self, site: Dict, task: Dict) -> Tuple[bool, str]:
+        """Submit one claim using its site-specific request specification."""
+        handler = self._handler_for(site.get("url") or "")
         try:
-            wanted = int(exam_id)
-        except (TypeError, ValueError):
-            return False, "任务 ID 无效"
+            path, data = handler.claim_request(task)
+        except (TypeError, ValueError) as err:
+            return False, str(err)
         base = self._base_url(site)
         response = RequestUtils(
             cookies=site.get("cookie"),
@@ -271,29 +289,26 @@ class TaskHelper(_PluginBase):
             proxies=settings.PROXY if site.get("proxy") else None,
             timeout=self._timeout,
         ).post_res(
-            url=urljoin(base + "/", self.TASK_AJAX_PATH.lstrip("/")),
-            data={"action": "claimTask", "params[exam_id]": wanted},
+            url=urljoin(base + "/", path.lstrip("/")),
+            data=data,
         )
         if response is None:
             return False, "领取请求无响应"
         if response.status_code != 200:
             return False, f"领取请求失败：HTTP {response.status_code}"
-        try:
-            result = response.json()
-        except Exception as err:
-            return False, f"领取响应解析失败：{err}"
-        message = result.get("msg") or result.get("message") or ""
-        if result.get("ret") == 0:
+        success, message = handler.parse_claim_response(response, task)
+        task_id = self._task_id(task)
+        if success:
             logger.info(
-                f"[任务助手] {site.get('name')} 任务 ID={wanted} 领取成功："
+                f"[任务助手] {site.get('name')} 任务 ID={task_id} 领取成功："
                 f"{message or '无返回消息'}"
             )
-            return True, message or "领取成功"
-        logger.warning(
-            f"[任务助手] {site.get('name')} 任务 ID={wanted} 领取失败："
-            f"ret={result.get('ret')} {message or '无返回消息'}"
-        )
-        return False, message or f"领取失败（ret={result.get('ret')}）"
+        else:
+            logger.warning(
+                f"[任务助手] {site.get('name')} 任务 ID={task_id} 领取失败："
+                f"{message or '无返回消息'}"
+            )
+        return success, message
 
     def _save_feedback(self, success: bool, message: str,
                        site_name: str = "", task_name: str = "") -> None:
@@ -315,13 +330,38 @@ class TaskHelper(_PluginBase):
             claims = config.get("default_claims")
             self._default_claims = claims if isinstance(claims, dict) else {}
 
-    def _mark_claimed(self, site_id: str, exam_id: int) -> None:
+    def _prune_stale_default(self, site_id: str, tasks: List[Dict],
+                             site_name: str = "") -> bool:
+        """Cancel a saved default after it disappears from a valid task list."""
+        if not tasks:
+            return False
+        self._load_default_claims()
+        site_id = str(site_id)
+        current = self._default_claims.get(site_id)
+        if not current:
+            return False
+        current_id = current.get("task_id")
+        if current_id is not None and self._tasks_with_id(tasks, current_id):
+            return False
+
+        task_name = current.get("task_name") or str(current_id or "未知任务")
+        self._default_claims.pop(site_id, None)
+        self._persist_default_claims()
+        message = (
+            f"站点「{site_name or site_id}」的默认任务《{task_name}》"
+            "已不在最新任务列表中，已自动取消"
+        )
+        logger.info(f"[任务助手] {message}")
+        self._save_feedback(True, message, site_name, task_name)
+        return True
+
+    def _mark_claimed(self, site_id: str, task_id: Any) -> None:
         key = f"site_{site_id}"
         data = self.get_data(key)
         if not data:
             return
         tasks = data.get("tasks") or []
-        target = self._task_by_id(tasks, exam_id)
+        target = self._task_by_id(tasks, task_id)
         if not target:
             return
         target["claimed"] = True
@@ -379,9 +419,10 @@ class TaskHelper(_PluginBase):
                 )
                 self._save_feedback(False, message, site_name, task_name)
                 return self._api_failure(message)
-            success, message = self._request_claim(site, target["exam_id"])
+            target_id = self._task_id(target)
+            success, message = self._request_claim(site, target)
             if success:
-                self._mark_claimed(site_id, target["exam_id"])
+                self._mark_claimed(site_id, target_id)
                 self.refresh(site_ids=[site_id])
             feedback = (
                 f"已直接领取《{task_name}》：{message}"
@@ -392,7 +433,7 @@ class TaskHelper(_PluginBase):
             return {
                 "success": success,
                 "message": feedback,
-                "task_id": target["exam_id"],
+                "task_id": target_id,
             }
         except Exception as err:
             logger.exception("[任务助手] 直接领取异常")
@@ -405,6 +446,15 @@ class TaskHelper(_PluginBase):
         return {"success": False, "message": message}
 
     def set_default_api(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            return self._set_default_api(data)
+        except Exception as err:
+            logger.exception("[任务助手] 设置默认任务异常")
+            message = f"设置默认任务异常：{err}"
+            self._save_feedback(False, message)
+            return self._api_failure(message)
+
+    def _set_default_api(self, data: Dict[str, Any]) -> Dict[str, Any]:
         self._load_default_claims()
         operation = data.get("action")
         if operation != "set_default":
@@ -420,11 +470,9 @@ class TaskHelper(_PluginBase):
         current_id = current.get("task_id") if current else None
         site_name = site_data.get("site_name") or (site or {}).get("name") or site_id
         task_name = str(task_id)
+        refreshed_tasks = None
         if current_id is not None:
-            try:
-                same_as_current = int(current_id) == int(task_id)
-            except (TypeError, ValueError):
-                same_as_current = False
+            same_as_current = self._same_task_id(current_id, task_id)
             if same_as_current:
                 task_name = current.get("task_name") or str(task_id)
                 self._default_claims.pop(site_id, None)
@@ -432,6 +480,13 @@ class TaskHelper(_PluginBase):
                 message = f"已取消《{task_name}》的默认任务（未提交领取）"
                 self._save_feedback(True, message, site_name, task_name)
                 return {"success": True, "message": message}
+        if current and site:
+            refreshed_tasks = self._fetch_site_tasks(site)
+            if refreshed_tasks:
+                self._prune_stale_default(
+                    site_id, refreshed_tasks, site_name
+                )
+                current = self._default_claims.get(site_id)
         if current:
             message = (
                 f"站点「{site_name}」已设置默认任务《{current.get('task_name') or current_id}」；"
@@ -442,7 +497,11 @@ class TaskHelper(_PluginBase):
 
         tasks = site_data.get("tasks") or []
         if site:
-            tasks = self._fetch_site_tasks(site)
+            tasks = (
+                refreshed_tasks
+                if refreshed_tasks is not None
+                else self._fetch_site_tasks(site)
+            )
             if not tasks:
                 message = "无法重新获取站点任务页，暂不能设置默认领取"
                 self._save_feedback(False, message, site_name)
@@ -468,7 +527,7 @@ class TaskHelper(_PluginBase):
             return self._api_failure(message)
 
         self._default_claims[site_id] = {
-            "task_id": int(target["exam_id"]),
+            "task_id": self._task_id(target),
             "task_name": task_name,
         }
         self._persist_default_claims()
@@ -481,7 +540,7 @@ class TaskHelper(_PluginBase):
         return {
             "success": True,
             "message": message,
-            "task_id": target["exam_id"],
+            "task_id": self._task_id(target),
         }
 
     def run_default_claims(self) -> Dict[str, int]:
@@ -490,7 +549,7 @@ class TaskHelper(_PluginBase):
         summary = {"sites": 0, "attempted": 0, "claimed": 0, "failed": 0, "skipped": 0}
         sites = self._sites_by_id()
         selected = {str(site_id) for site_id in self._site_ids}
-        for site_id, default in self._default_claims.items():
+        for site_id, default in list(self._default_claims.items()):
             site_id = str(site_id)
             if site_id not in selected:
                 continue
@@ -502,11 +561,14 @@ class TaskHelper(_PluginBase):
             try:
                 task_id = default.get("task_id")
                 tasks = snapshot.get("tasks") or []
-                if any(task.get("claimed") for task in tasks):
-                    summary["skipped"] += 1
-                    continue
                 target = self._task_by_id(tasks, task_id)
                 if not target:
+                    self._prune_stale_default(
+                        site_id, tasks, snapshot.get("site_name") or ""
+                    )
+                    summary["skipped"] += 1
+                    continue
+                if self._site_has_claimed(tasks):
                     summary["skipped"] += 1
                     continue
                 default_state, _ = self._default_condition(target, snapshot)
@@ -518,10 +580,10 @@ class TaskHelper(_PluginBase):
                 if not site:
                     summary["skipped"] += 1
                     continue
-                success, message = self._request_claim(site, target["exam_id"])
+                success, message = self._request_claim(site, target)
                 if success:
                     summary["claimed"] += 1
-                    self._mark_claimed(site_id, target["exam_id"])
+                    self._mark_claimed(site_id, self._task_id(target))
                     self.refresh(site_ids=[site_id])
                     logger.info(
                         f"[任务助手] {site.get('name')} 默认任务《{target.get('name')}》"
@@ -576,6 +638,7 @@ class TaskHelper(_PluginBase):
         return None
 
     def refresh(self, site_ids: Optional[List[Any]] = None):
+        self._load_default_claims()
         snapshots = {}
         sites = {str(site.get("id")): site for site in SitesHelper().get_indexers()}
         users = self._user_metadata()
@@ -626,9 +689,10 @@ class TaskHelper(_PluginBase):
                     f"个人页用户链接："
                     f"{userdetails_links(profile_html) or '页面无 userdetails 链接'}"
                 )
-            tasks = handler.parse_tasks(
+            fresh_tasks = handler.parse_tasks(
                 html, now, hourly or 0, user_level=user_level, join_days=join_days
             )
+            tasks = fresh_tasks
             if join_days is None and any(
                 task.get("registered_days_min") is not None
                 or task.get("registered_days_max") is not None
@@ -644,6 +708,11 @@ class TaskHelper(_PluginBase):
             if not tasks and previous.get("tasks"):
                 tasks = previous["tasks"]
                 error += "，已保留上次结果"
+            if fresh_tasks:
+                self._prune_stale_default(
+                    str(site_id), fresh_tasks,
+                    site.get("name") or str(site_id),
+                )
             data = {
                 "site_id": site_id,
                 "site_name": site.get("name") or str(site_id),
@@ -761,6 +830,9 @@ class TaskHelper(_PluginBase):
             data["site_id"] = str(site_id)
             totals["sites"] += 1
             tasks = data.get("tasks") or []
+            self._prune_stale_default(
+                str(site_id), tasks, data.get("site_name") or ""
+            )
             for task in tasks:
                 task["state"] = evaluate_task(
                     task,
@@ -770,7 +842,7 @@ class TaskHelper(_PluginBase):
                     data.get("join_days"),
                 )
             apply_site_lock(tasks)
-            totals["claimed"] += sum(task["state"] == "已领取" for task in tasks)
+            totals["claimed"] += sum(bool(task.get("claimed")) for task in tasks)
             totals["actionable"] += sum(
                 task["state"] == CLAIMABLE_STATE for task in tasks
             )
@@ -872,19 +944,19 @@ class TaskHelper(_PluginBase):
             "已结束": "#64748b",
             "不可领取": "#64748b",
         }
-        exam_id = task.get("exam_id")
+        task_id = self._task_id(task)
         current_default = self._default_claims.get(site_id)
         is_default = bool(
             current_default
             and current_default.get("task_id") is not None
-            and exam_id is not None
-            and int(current_default["task_id"]) == int(exam_id)
+            and task_id is not None
+            and self._same_task_id(current_default["task_id"], task_id)
         )
-        claim_enabled = state == CLAIMABLE_STATE and exam_id is not None
+        claim_enabled = state == CLAIMABLE_STATE and task_id is not None
         default_enabled = is_default or (
             not current_default
             and default_state == CLAIMABLE_STATE
-            and exam_id is not None
+            and task_id is not None
         )
         claim_props = {
             "color": "green" if claim_enabled else colors.get(state, "#64748b"),
@@ -920,7 +992,7 @@ class TaskHelper(_PluginBase):
             default_text = "取消默认"
         elif current_default:
             default_text = "已有默认任务"
-        elif exam_id is None:
+        elif task_id is None:
             default_text = "任务ID缺失"
         elif not default_enabled:
             default_text = default_state or "不可用"
@@ -948,7 +1020,7 @@ class TaskHelper(_PluginBase):
                     "params": {
                         "action": "set_default",
                         "site_id": site_id,
-                        "task_id": exam_id,
+                        "task_id": task_id,
                     },
                 }
             },
@@ -968,7 +1040,7 @@ class TaskHelper(_PluginBase):
                     "params": {
                         "action": "claim",
                         "site_id": site_id,
-                        "task_id": exam_id,
+                        "task_id": task_id,
                     },
                 }
             },
@@ -983,31 +1055,41 @@ class TaskHelper(_PluginBase):
             for line in task.get("metrics") or []
         ]
         time_text = " ~ ".join(v for v in (task.get("start"), task.get("end")) if v)
-        conditions = [
-            self._chip(f"时间：{time_text or '-'}", "#f1f5f9",
-                       dark=True, text_color="#334155"),
-            *[
+        conditions = []
+        if time_text:
+            conditions.append(
+                self._chip(f"时间：{time_text}", "#f1f5f9",
+                           dark=True, text_color="#334155")
+            )
+        for item in task.get("checks") or []:
+            conditions.append(
             self._chip(
                 item["value"] if not item.get("name")
                 else f"{item['name']}：{item['value']}",
                 "#22c55e" if item.get("ok") is True else
                 "#ef4444" if item.get("ok") is False else "#f59e0b",
             )
-            for item in task.get("checks") or []
-            ],
-            self._chip(
-                f"{task.get('reward_name') or '完成奖励'}：{format_amount(task.get('reward', ''))}",
-                "#dcfce7",
-                dark=True,
-                text_color="#15803d",
-            ),
-            self._chip(
-                f"{task.get('penalty_name') or '失败扣除'}：{format_amount(task.get('penalty', ''))}",
-                "#fee2e2",
-                dark=True,
-                text_color="#b91c1c",
-            ),
-        ]
+            )
+        if task.get("reward"):
+            conditions.append(
+                self._chip(
+                    f"{task.get('reward_name') or '完成奖励'}："
+                    f"{format_amount(task.get('reward', ''))}",
+                    "#dcfce7",
+                    dark=True,
+                    text_color="#15803d",
+                )
+            )
+        if task.get("penalty"):
+            conditions.append(
+                self._chip(
+                    f"{task.get('penalty_name') or '失败扣除'}："
+                    f"{format_amount(task.get('penalty', ''))}",
+                    "#fee2e2",
+                    dark=True,
+                    text_color="#b91c1c",
+                )
+            )
         fields = []
         for name, value in (task.get("extra_fields") or {}).items():
             fields.append((name, format_amount(value)))
