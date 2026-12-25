@@ -23,6 +23,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y jq zip
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build compiled plugins
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for plugin_root in plugins plugins.v[0-9]*; do
+            [ -d "$plugin_root" ] || continue
+            case "$plugin_root" in
+              plugins|plugins.v[0-9]*) ;;
+              *) continue ;;
+            esac
+            for package_file in "$plugin_root"/*/package.json; do
+              plugin_dir="$(dirname "$package_file")"
+              echo "Building $plugin_dir"
+              if [ -f "${plugin_dir}/package-lock.json" ]; then
+                npm --prefix "$plugin_dir" ci
+              else
+                npm --prefix "$plugin_dir" install
+              fi
+              npm --prefix "$plugin_dir" run build
+            done
+          done
+
       - name: Build and release changed plugins
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -51,20 +78,17 @@ jobs:
               plugin_version="${entry##*|}"
               plugin_id_lc="$(echo "$plugin_id" | tr '[:upper:]' '[:lower:]')"
 
+              package_name="$(basename "$pkg_file")"
+              if [ "$package_name" = "package.json" ]; then
+                plugin_root="plugins"
+              else
+                generation="${package_name#package.}"
+                generation="${generation%.json}"
+                plugin_root="plugins.${generation}"
+              fi
+              candidate="${plugin_root}/${plugin_id_lc}"
               plugin_dir=""
-              case "$pkg_file" in
-                package.v3.json)
-                  candidate="plugins.v3/${plugin_id_lc}"
-                  if [ -d "$candidate" ]; then plugin_dir="$candidate"; fi
-                  ;;
-                package.v2.json)
-                  candidate="plugins.v2/${plugin_id_lc}"
-                  if [ -d "$candidate" ]; then plugin_dir="$candidate"; fi
-                  if [ -z "$plugin_dir" ] && [ -d "plugins/${plugin_id_lc}" ]; then
-                    plugin_dir="plugins/${plugin_id_lc}"
-                  fi
-                  ;;
-              esac
+              if [ -d "$candidate" ]; then plugin_dir="$candidate"; fi
 
               if [ -z "$plugin_dir" ]; then
                 echo "WARN: directory for $plugin_id not found for $pkg_file, skip."
@@ -83,7 +107,7 @@ jobs:
               prev_tag="$(git tag --list "${plugin_id}_v*" --sort=-version:refname | head -n 1 || true)"
 
               changed=1
-              if [ -n "$prev_tag" ]; then
+              if [ -n "$prev_tag" ] && [ ! -f "${plugin_dir}/package.json" ]; then
                 if git diff --quiet "$prev_tag" -- "$plugin_dir"; then
                   changed=0
                 fi
@@ -97,7 +121,9 @@ jobs:
 
               echo "Packing $plugin_id from $plugin_dir -> $asset"
               rm -f "$asset"
-              (cd "$(dirname "$plugin_dir")" && zip -r "$GITHUB_WORKSPACE/$asset" "$(basename "$plugin_dir")" -x "*/__pycache__/*" -x "*.pyc") >/dev/null
+              (cd "$(dirname "$plugin_dir")" && zip -r "$GITHUB_WORKSPACE/$asset" "$(basename "$plugin_dir")" \
+                -x "*/node_modules" -x "*/node_modules/" -x "*/node_modules/*" \
+                -x "*/__pycache__/*" -x "*.pyc" -x "*.zip") >/dev/null
 
               # If same tag exists, delete release and both remote/local tag first
               if gh release view "$tag" >/dev/null 2>&1; then
@@ -116,7 +142,12 @@ jobs:
             done
           }
 
-          process_package "package.v2.json"
-          process_package "package.v3.json"
-
+          shopt -s nullglob
+          package_files=(package.v[0-9]*.json)
+          if [ -f package.json ]; then
+            process_package "package.json"
+          fi
+          for package_file in "${package_files[@]}"; do
+            process_package "$package_file"
+          done
 

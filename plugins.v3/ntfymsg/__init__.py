@@ -1,12 +1,20 @@
 import base64
 import json
+from collections.abc import Mapping
 
 from typing import Any, List, Dict, Tuple
 
 from app.sdk.events import eventmanager, Event
 from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    NotificationLink,
+)
 from app.sdk.plugin import _PluginBase
+from app.schemas.notification import NotificationTextFormat
 from app.schemas.types import EventType, MessageType
 
 
@@ -16,7 +24,7 @@ class NtfyClient:
     def send(self, message: str, title: str = None, format_as_markdown: bool = False):
         """向配置的 ntfy 主题发布消息并返回接口响应。"""
         headers = {
-            "Title": title.encode(encoding='utf-8'),
+            "Title": str(title or "").encode(encoding='utf-8'),
             "Markdown": "true" if format_as_markdown else "false",
             "Icon": "https://cdn.jsdelivr.net/gh/jxxghp/MoviePilot-Frontend@v2/public/logo.png",
         }
@@ -71,7 +79,7 @@ class NtfyMsg(_PluginBase):
     # 插件名称
     plugin_name = "ntfy 消息通知"
     # 插件描述
-    plugin_desc = "支持使用 ntfy 发送消息通知。"
+    plugin_desc = "支持使用 ntfy 发送消息通知，并将结构化通知转换为 Markdown 富文本。"
     # 插件图标
     plugin_icon = "Ntfy_A.png"
     # 插件版本
@@ -347,6 +355,70 @@ class NtfyMsg(_PluginBase):
     def get_page(self) -> List[dict]:
         pass
 
+    @staticmethod
+    def _render_rich_content(content: Any) -> str:
+        """把宿主结构化通知转换为 ntfy 支持的 Markdown 正文。"""
+        if not content:
+            return ""
+        try:
+            if isinstance(content, NotificationContent):
+                notification = content
+            elif isinstance(content, Mapping):
+                blocks = []
+                for item in content.get("blocks") or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    blocks.append(NotificationBlock(
+                        title=item.get("title"),
+                        text=item.get("text"),
+                        collapsed=bool(item.get("collapsed", False)),
+                    ))
+                fields = []
+                for item in content.get("fields") or []:
+                    if not isinstance(item, Mapping) or not item.get("label"):
+                        continue
+                    fields.append(NotificationField(
+                        label=str(item.get("label") or ""),
+                        value=str(item.get("value") or ""),
+                        full_width=bool(item.get("full_width", False)),
+                    ))
+                links = []
+                for item in content.get("links") or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    try:
+                        links.append(NotificationLink(
+                            label=str(item.get("label") or ""),
+                            url=str(item.get("url") or ""),
+                        ))
+                    except ValueError:
+                        continue
+                notification = NotificationContent(
+                    title=content.get("title"),
+                    blocks=blocks,
+                    fields=fields,
+                    links=links,
+                    footer=content.get("footer"),
+                )
+            else:
+                return ""
+            return notification.render(NotificationTextFormat.MARKDOWN).strip()
+        except Exception as err:
+            logger.debug(f"ntfy 富文本通知渲染失败，回退纯文本：{str(err)}")
+            return ""
+
+    @classmethod
+    def _message_markdown(cls, msg_body: Mapping[str, Any]) -> str:
+        """选择最合适的 Markdown 正文：宿主富文本、结构化内容、纯文本回退。"""
+        rich_message = str(msg_body.get("rich_message") or "").strip()
+        rich_format = str(msg_body.get("rich_message_format") or "markdown").lower()
+        if rich_message and rich_format == "markdown":
+            return rich_message
+        rendered = cls._render_rich_content(msg_body.get("rich_content"))
+        if rendered:
+            return rendered
+        return ""
+
     @eventmanager.register(EventType.NoticeMessage)
     def send(self, event: Event):
         """
@@ -365,10 +437,16 @@ class NtfyMsg(_PluginBase):
             return
         # 类型
         msg_type: MessageType = msg_body.get("type")
+        rich_content = msg_body.get("rich_content")
         # 标题
-        title = msg_body.get("title") or "\u200b"
-        # 文本
-        text = msg_body.get("text") or "\u200b"
+        rich_title = ""
+        if isinstance(rich_content, Mapping):
+            rich_title = str(rich_content.get("title") or "")
+        elif isinstance(rich_content, NotificationContent):
+            rich_title = str(rich_content.title or "")
+        title = msg_body.get("title") or rich_title or "\u200b"
+        # 富文本优先使用 Markdown，普通消息继续使用宿主 text。
+        text = self._message_markdown(msg_body) or msg_body.get("text") or "\u200b"
 
         if not title and not text:
             logger.warn("标题和内容不能同时为空")

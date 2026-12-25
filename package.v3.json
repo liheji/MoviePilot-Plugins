@@ -1,7 +1,7 @@
 {
   "NtfyMsg": {
     "name": "ntfy消息推送",
-    "description": "支持使用ntfy发送消息通知。",
+    "description": "支持使用 ntfy 发送消息通知，并将 MoviePilot 结构化通知转换为 Markdown 富文本。",
     "labels": "消息通知",
     "version": "2.0.0",
     "icon": "Ntfy_A.png",
@@ -9,7 +9,7 @@
     "level": 1,
     "system_version": ">=3.3.6,<4",
     "history": {
-      "v2.0.0": "适配 MoviePilot Lite v3：迁移至插件 SDK、MessageType 与 RequestUtils，保留标题正文兜底、消息类型过滤、Token/账号认证和用户动作",
+      "v2.0.0": "适配 MoviePilot Lite v3：迁移至插件 SDK、MessageType 与 RequestUtils；支持宿主 rich_message 和 rich_content 转 Markdown 富文本，保留纯文本回退、标题正文兜底、消息类型过滤、Token/账号认证和用户动作",
       "v1.3": "修复标题或文本为空时，通知发送失败的问题",
       "v1.2": "修复 ntfy 通知图标链接失效的问题",
       "v1.1": "添加Token认证和用户动作"
